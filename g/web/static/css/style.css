@@ -882,6 +882,7 @@ footer {
     display: flex;
     justify-content: center;
     align-items: center;
+    min-height: 100vh;
     width: 100%;
 }
 
@@ -991,8 +992,12 @@ footer {
 }
 
 .login-footer {
-    margin-top: 18px;
+    padding: 16px 30px 24px;
     text-align: center;
+    color: #999;
+    font-size: 0.82rem;
+    line-height: 1.6;
+    border-top: 1px solid #f0f0f0;
 }
 
 .login-register-link {
