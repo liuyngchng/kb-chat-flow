@@ -303,6 +303,7 @@ func main() {
 		v1.GET("/vdb", h.Vdb.MyList)
 		v1.GET("/vdb/pub", h.Vdb.PubList)
 		v1.POST("/vdb/search", h.Vdb.Search)
+		v1.POST("/vdb/retrieval", h.Vdb.Retrieval)
 	}
 
 	// --- 聊天 API（仅 chat 角色） ---
@@ -398,6 +399,7 @@ func main() {
 		openAPI.GET("/vdb", h.Vdb.MyList)
 		openAPI.GET("/vdb/pub", h.Vdb.PubList)
 		openAPI.POST("/vdb/search", h.Vdb.Search)
+		openAPI.POST("/vdb/retrieval", h.Vdb.Retrieval)
 	}
 
 	// --- open_api 聊天 API（仅 chat 角色） ---

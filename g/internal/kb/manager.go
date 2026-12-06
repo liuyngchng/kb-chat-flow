@@ -306,23 +306,140 @@ func (m *Manager) DeleteFile(fileID int64, uid string) error {
 // 检索
 // ============================================================
 
-// SearchInKB 在单个知识库中检索
+// RerankAvailable 返回 rerank 是否已配置（开放检索接口依赖它，未配置时必须报错）。
+func (m *Manager) RerankAvailable() bool {
+	return m.rerankClient != nil
+}
+
+// SearchInKB 在单个知识库中检索（返回拼接后的文本上下文，供 chat 内部使用）
 func (m *Manager) SearchInKB(query string, vdbID int64, uid string, topK int, scoreThreshold float64) (string, error) {
-	vs, err := m.getOrCreateStore(vdbID)
+	results, _, err := m.retrieveInKB(query, vdbID, topK, scoreThreshold, m.cfg.KB.RerankEnabled, false)
 	if err != nil {
 		return "", err
+	}
+
+	var sb strings.Builder
+	for _, r := range results {
+		content := strings.ReplaceAll(r.Content, "\n", "")
+		if strings.Contains(content, ".......................") {
+			continue
+		}
+		sb.WriteString(content)
+		sb.WriteString("\n")
+	}
+
+	return sb.String(), nil
+}
+
+// RetrieveInKB 在单个知识库中结构化检索，返回带知识库归属与分数的 chunk 列表（开放接口）。
+// 重排序（rerank）为必须步骤：未配置或失败均直接报错。
+func (m *Manager) RetrieveInKB(query string, vdbID int64, topK int, scoreThreshold float64) ([]model.RetrievalChunk, error) {
+	results, reranked, err := m.retrieveInKB(query, vdbID, topK, scoreThreshold, true, true)
+	if err != nil {
+		return nil, err
+	}
+
+	vdbInfo, _ := m.store.GetVdbByID(vdbID)
+	kbName := fmt.Sprintf("KB_%d", vdbID)
+	if vdbInfo != nil {
+		kbName = vdbInfo.Name
+	}
+
+	scoreType := "dense_cosine"
+	if reranked {
+		scoreType = "rerank"
+	}
+
+	chunks := make([]model.RetrievalChunk, 0, len(results))
+	for _, r := range results {
+		chunks = append(chunks, model.RetrievalChunk{
+			SearchResult: r,
+			VdbID:        vdbID,
+			VdbName:      kbName,
+			ScoreType:    scoreType,
+		})
+	}
+	return chunks, nil
+}
+
+// RetrieveInKBs 在指定的多个知识库中结构化检索，返回带知识库归属的 chunk 列表（开放接口）。
+// vdb_ids 是调用方显式指定的，任一个失败都直接返回错误，避免静默返回部分结果。
+func (m *Manager) RetrieveInKBs(query string, vdbIDs []int64, topK int, scoreThreshold float64) ([]model.RetrievalChunk, error) {
+	var out []model.RetrievalChunk
+	for _, vdbID := range vdbIDs {
+		chunks, err := m.RetrieveInKB(query, vdbID, topK, scoreThreshold)
+		if err != nil {
+			return nil, fmt.Errorf("检索知识库 %d 失败: %w", vdbID, err)
+		}
+		out = append(out, chunks...)
+	}
+	return out, nil
+}
+
+// RetrieveAllKBs 在用户所有可访问知识库（我的 + 公开）中结构化检索（开放接口）。
+// 单个知识库失败仅记日志并跳过；但 rerank 未配置属于全局性错误，由调用方（handler）预先校验。
+func (m *Manager) RetrieveAllKBs(query string, uid string, topK int, scoreThreshold float64) []model.RetrievalChunk {
+	myKBs, err := m.store.GetUserVdbs(uid)
+	if err != nil {
+		slog.Error("kb_retrieve_get_my_kbs_failed", "error", err)
+	}
+	pubKBs, err := m.store.GetPublicVdbs(uid)
+	if err != nil {
+		slog.Error("kb_retrieve_get_public_kbs_failed", "error", err)
+	}
+
+	// 去重：我的知识库优先，公开库排除已拥有的
+	seen := make(map[int64]bool)
+	var kbs []model.VdbInfo
+	for _, kb := range myKBs {
+		seen[kb.ID] = true
+		kbs = append(kbs, kb)
+	}
+	for _, kb := range pubKBs {
+		if !seen[kb.ID] {
+			kbs = append(kbs, kb)
+		}
+	}
+
+	var out []model.RetrievalChunk
+	for _, kb := range kbs {
+		chunks, err := m.RetrieveInKB(query, kb.ID, topK, scoreThreshold)
+		if err != nil {
+			slog.Error("kb_retrieve_all_kbs_failed", "kb", kb.Name, "error", err)
+			continue
+		}
+		out = append(out, chunks...)
+	}
+	return out
+}
+
+// retrieveInKB 核心检索：embedding → dense/sparse 混合检索 → 可选 rerank → 截断 topK。
+// 返回 (results, reranked, error)；reranked 表示本次检索是否真正执行了 rerank（且结果 score 为 rerank 分数）。
+// requireRerank=true 时：rerank 未配置或调用失败都会直接返回错误，而不是降级。
+func (m *Manager) retrieveInKB(query string, vdbID int64, topK int, scoreThreshold float64, useRerank, requireRerank bool) ([]model.SearchResult, bool, error) {
+	vs, err := m.getOrCreateStore(vdbID)
+	if err != nil {
+		return nil, false, err
 	}
 
 	// 计算 query 向量
 	queryVec, err := m.getEmbClient().EmbedSingle(query)
 	if err != nil {
-		return "", fmt.Errorf("query embedding 失败: %w", err)
+		return nil, false, fmt.Errorf("query embedding 失败: %w", err)
 	}
 
-	// 确定检索条数：如果启用 rerank，先多检索一些
+	// 是否真正执行 rerank
+	doRerank := useRerank
+	if useRerank && m.rerankClient == nil {
+		if requireRerank {
+			return nil, false, fmt.Errorf("rerank 未配置（需设置 api.rerank_api_uri 与 api.rerank_model_name）")
+		}
+		doRerank = false
+	}
+
+	// 确定检索条数：启用 rerank 时先多检索一些
 	retrieveN := topK
-	useRerank := m.cfg.KB.RerankEnabled && m.rerankClient != nil
-	if useRerank {
+	if doRerank {
 		retrieveN = m.cfg.KB.RerankRetrieveN
 		if retrieveN <= topK {
 			retrieveN = topK * 3
@@ -340,11 +457,12 @@ func (m *Manager) SearchInKB(query string, vdbID int64, uid string, topK int, sc
 		results, err = vs.Search(queryVec, retrieveN, scoreThreshold)
 	}
 	if err != nil {
-		return "", err
+		return nil, false, err
 	}
 
 	// Rerank 重排序
-	if useRerank && len(results) > topK {
+	reranked := false
+	if doRerank && len(results) > 0 {
 		// 提取文档内容列表
 		docs := make([]string, len(results))
 		for i, r := range results {
@@ -353,32 +471,32 @@ func (m *Manager) SearchInKB(query string, vdbID int64, uid string, topK int, sc
 
 		rerankResults, err := m.rerankClient.Rerank(query, docs, topK)
 		if err != nil {
-			slog.Warn("kb_rerank_failed_fallback", "error", err)
-			// 回退：使用原始顺序的前 topK 条
-			results = results[:topK]
-		} else {
-			// 按 rerank 结果重新排序
-			reordered := make([]model.SearchResult, 0, len(rerankResults))
-			for _, rr := range rerankResults {
-				if rr.Index >= 0 && rr.Index < len(results) {
-					reordered = append(reordered, results[rr.Index])
-				}
+			if requireRerank {
+				return nil, false, fmt.Errorf("rerank 调用失败: %w", err)
 			}
-			results = reordered
+			slog.Warn("kb_rerank_failed_fallback", "error", err)
+			if len(results) > topK {
+				results = results[:topK]
+			}
+			return results, false, nil
 		}
+
+		// 按 rerank 结果重新排序，并用 rerank 分数覆盖原始 score
+		reordered := make([]model.SearchResult, 0, len(rerankResults))
+		for _, rr := range rerankResults {
+			if rr.Index >= 0 && rr.Index < len(results) {
+				r := results[rr.Index]
+				r.Score = rr.RelevanceScore
+				reordered = append(reordered, r)
+			}
+		}
+		results = reordered
+		reranked = true
+	} else if len(results) > topK {
+		results = results[:topK]
 	}
 
-	var sb strings.Builder
-	for _, r := range results {
-		content := strings.ReplaceAll(r.Content, "\n", "")
-		if strings.Contains(content, ".......................") {
-			continue
-		}
-		sb.WriteString(content)
-		sb.WriteString("\n")
-	}
-
-	return sb.String(), nil
+	return results, reranked, nil
 }
 
 // SearchInKBs 在指定的多个知识库中检索
@@ -789,7 +907,7 @@ func splitText(text string, chunkSize, chunkOverlap int) []string {
 	separators := []string{
 		"\n\n", // 段落
 		"\n",   // 行
-		"。",   // 中文句子
+		"。",    // 中文句子
 		"！",
 		"？",
 		"；",

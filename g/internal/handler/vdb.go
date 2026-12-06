@@ -178,6 +178,67 @@ func (h *VdbHandler) ProcessInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": finfo})
 }
 
+// Retrieval 结构化混合检索开放接口 POST /api/vdb/retrieval
+// 返回 chunk 级结果（含 score / source / vdb 归属）。rerank 为必须步骤，未配置直接报错。
+func (h *VdbHandler) Retrieval(c *gin.Context) {
+	uid := getAuthUID(c)
+
+	// rerank 是开放检索接口的硬性要求，未配置时直接拒绝，避免返回未重排的低质结果
+	if !h.kbMgr.RerankAvailable() {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "rerank 未配置，开放检索接口不可用（需设置 api.rerank_api_uri 与 api.rerank_model_name）",
+		})
+		return
+	}
+
+	var req model.VdbRetrievalRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "参数错误: " + err.Error()})
+		return
+	}
+
+	if req.Query == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "query 不能为空"})
+		return
+	}
+
+	topK := h.cfg.KB.TopK
+	if req.TopK != nil {
+		topK = *req.TopK
+	}
+	if topK <= 0 {
+		topK = 3
+	}
+
+	scoreThreshold := h.cfg.KB.ScoreThreshold
+	if req.ScoreThreshold != nil {
+		scoreThreshold = *req.ScoreThreshold
+	}
+
+	var (
+		chunks []model.RetrievalChunk
+		err    error
+	)
+	// 优先级: vdb_ids > vdb_id > 检索所有可访问知识库
+	switch {
+	case len(req.VdbIDs) > 0:
+		chunks, err = h.kbMgr.RetrieveInKBs(req.Query, req.VdbIDs, topK, scoreThreshold)
+	case req.VdbID > 0:
+		chunks, err = h.kbMgr.RetrieveInKB(req.Query, req.VdbID, topK, scoreThreshold)
+	default:
+		chunks = h.kbMgr.RetrieveAllKBs(req.Query, uid, topK, scoreThreshold)
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if chunks == nil {
+		chunks = []model.RetrievalChunk{}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"data": chunks})
+}
+
 // Search 在知识库中检索 POST /api/vdb/search
 func (h *VdbHandler) Search(c *gin.Context) {
 	uid := getAuthUID(c)

@@ -217,6 +217,15 @@ type VdbSearchRequest struct {
 	Query  string  `json:"query" binding:"required"`
 }
 
+// VdbRetrievalRequest 结构化检索请求（开放接口 /open_api/vdb/retrieval）
+type VdbRetrievalRequest struct {
+	Query          string   `json:"query" binding:"required"`
+	VdbID          int64    `json:"vdb_id"`                    // 单个知识库 ID，与 VdbIDs 二选一
+	VdbIDs         []int64  `json:"vdb_ids,omitempty"`         // 多个知识库 ID，为空则检索所有可访问知识库
+	TopK           *int     `json:"top_k,omitempty"`           // 覆盖默认 top_k
+	ScoreThreshold *float64 `json:"score_threshold,omitempty"` // 覆盖默认 score_threshold
+}
+
 // FaqMatchRequest FAQ 匹配请求
 type FaqMatchRequest struct {
 	Query string `json:"query" binding:"required"`
@@ -301,6 +310,14 @@ type SearchResult struct {
 	Content string            `json:"content"`
 	Meta    map[string]string `json:"metadata"`
 	Score   float64           `json:"score"`
+}
+
+// RetrievalChunk 结构化检索结果片段（开放接口返回，附知识库归属）
+type RetrievalChunk struct {
+	SearchResult
+	VdbID     int64  `json:"vdb_id"`
+	VdbName   string `json:"vdb_name"`
+	ScoreType string `json:"score_type"` // 分数语义：rerank | dense_cosine（rerank 失败降级时）
 }
 
 // VectorRecord 向量记录（用于插入）

@@ -397,6 +397,8 @@ curl -X POST <HOST>/open_api/vdb/1/upload \
 
 `POST /open_api/vdb/search`
 
+> ⚠️ 该接口返回的是**拼接后的纯文本**（供内部 chat 使用），会丢失 chunk 边界、score、来源等结构化信息。**对外开放给其他 AI 应用时，请优先使用下方「结构化检索」接口 `POST /open_api/vdb/retrieval`。**
+
 支持三种搜索模式：
 
 **模式 1 — 搜索多个知识库**（推荐）：
@@ -437,6 +439,63 @@ curl -X POST <HOST>/open_api/vdb/search \
 | vdb_id | int |   | 单个知识库 ID（兼容旧版） |
 
 > 优先级: `vdb_ids` > `vdb_id` > 搜索所有可访问知识库（我的 + 公开）
+
+### 结构化检索（混合检索开放接口，推荐对外使用）
+
+`POST /open_api/vdb/retrieval`
+
+这是本项目**面向其他 AI 应用开放的核心接口**：对知识库做 dense（语义）+ sparse（关键词 BM25）混合检索（Qdrant 后端走 RRF 融合；local/milvus 后端自动降级为 dense），**强制 Rerank 重排序**，返回**带 score、来源与知识库归属的 chunk 列表**。
+
+> ⚠️ **Rerank 为必须步骤**：未配置 rerank（`api.rerank_api_uri` + `api.rerank_model_name`）或 rerank 调用失败时，接口直接返回错误，不降级返回未重排结果。
+
+```bash
+curl -X POST <HOST>/open_api/vdb/retrieval \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "燃气费怎么算",
+    "vdb_ids": [1, 2],
+    "top_k": 5,
+    "score_threshold": 0.1
+  }'
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "燃气费说明.pdf_chunk_3",
+      "content": "阶梯气价：第一档...",
+      "metadata": {"source": "/data/upload_doc/燃气费说明.pdf"},
+      "score": 0.87,
+      "vdb_id": 1,
+      "vdb_name": "燃气知识库",
+      "score_type": "rerank"
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| query | string | ✅ | 检索语句 |
+| vdb_ids | int[] |   | 多个知识库 ID，优先级最高 |
+| vdb_id | int |   | 单个知识库 ID |
+| top_k | int |   | 返回条数，默认取系统配置 `kb.top_k`（默认 3） |
+| score_threshold | float |   | 相似度阈值，默认取系统配置 `kb.score_threshold`（默认 0.1） |
+
+**返回字段说明**：
+
+| 字段 | 说明 |
+|------|------|
+| id | chunk 唯一 ID（`<文件名>_chunk_<序号>`） |
+| content | 检索到的文本片段 |
+| metadata.source | 来源文件的绝对路径 |
+| score | Rerank 相关性分数 |
+| score_type | 固定为 `rerank`（表示 score 为 rerank 分数） |
+| vdb_id / vdb_name | 命中的知识库 ID 与名称 |
+
+> 优先级与 `search` 一致：`vdb_ids` > `vdb_id` > 检索所有可访问知识库（我的 + 公开）。
 
 ### 查询处理进度
 

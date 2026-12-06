@@ -145,6 +145,10 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
 
 ## 4. 部署拓扑
 
+> **定位**：本系统的核心能力是**混合检索（dense + sparse）+ 强制 Rerank 重排序**，并作为**开放接口**对外提供——`POST /open_api/vdb/retrieval`（`Authorization: Bearer <token>`），返回带 score/来源/知识库归属的 chunk 列表，供知识问答等其他 AI 应用直接调用。聊天（chat）只是 admin 节点上的一项**测试/验证功能**，用来观察检索效果，不是对外主入口。旧接口 `POST /open_api/vdb/search` 返回拼接文本，仅供内部 chat 使用。
+
+![部署拓扑图（物理视图 · 检索服务为中心）](topology.svg)
+
 ### 4.1 方案 A：local（SQLite）单机部署
 
 ```
@@ -170,15 +174,15 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
 
 ```
                     ┌──────────────────────────┐
-  浏览器 / 第三方 ──▶│  负载均衡（Nginx/LB）      │
-                    └────────────┬─────────────┘
+  外部 AI 应用 / ───▶│  负载均衡（Nginx/LB）      │
+  管理员终端         └────────────┬─────────────┘
                                  │ :19007
                  ┌───────────────┼───────────────┐
                  ▼               ▼               ▼
         ┌────────────────┐ ┌────────────────┐        … 按需扩展
-        │ chat 节点 ×1    │ │ chat 节点 ×2    │
+        │ 检索服务 ×1     │ │ 检索服务 ×2     │
         │ role=chat      │ │ role=chat      │
-        │ mode=cluster   │ │ mode=cluster   │
+        │ 混合检索开放接口 │ │ 混合检索开放接口 │
         └───────┬────────┘ └───────┬────────┘
                 │                  │
                 └────────┬─────────┘
@@ -187,12 +191,14 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
         ┌────────────────────────────────┐
         │   向量库  Milvus 或 Qdrant       │
         │   （独立部署，可单节点/集群）      │
+        │   dense + sparse 混合检索        │
         └────────────────────────────────┘
 
         ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
         │ admin 节点 ×1 │   │   MySQL      │   │ Redis        │
         │ role=admin   │   │ （元数据）     │   │（会话/锁/发布）│
         │ 文件处理Worker│   └──────────────┘   └──────────────┘
+        │ chat 测试页   │
         └──────┬───────┘
                │
         ┌──────▼───────┐
@@ -200,21 +206,21 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
         └──────────────┘
 ```
 
-- **chat 节点**：无状态，只跑聊天/检索面，挂负载均衡水平扩展。
-- **admin 节点**：单实例，跑管理面 + 文件处理 Worker（ingestion）。
+- **检索服务（role=chat，N 台无状态）**：对外开放混合检索能力，核心接口 `POST /open_api/vdb/retrieval`（强制 rerank）；水平扩展。
+- **admin 节点（单实例）**：管理面 + 文件处理 Worker（ingestion）+ chat 测试页（验证检索效果）。
 - **MySQL + Redis + 对象存储**：集群模式共享状态（会话、分布式锁、文件、配置热加载）。
-- **向量库**：独立部署；milvus 可分布式，qdrant 可多副本。
+- **向量库**：独立部署；milvus 可分布式，qdrant 可多副本；dense（语义）+ sparse（关键词 BM25）双路检索。
 
 ### 4.3 部署形态对照
 
 | 组件 | 方案 A（local） | 方案 B/C（milvus/qdrant） |
 |------|----------------|--------------------------|
-| 应用节点 | 1 台（role=all） | N 台 chat + 1 台 admin |
+| 应用节点 | 1 台（role=all） | N 台检索服务（role=chat）+ 1 台 admin |
 | 元数据 | 本地 SQLite | MySQL |
 | 向量库 | 本地 SQLite（进程内） | Milvus / Qdrant 独立部署 |
 | 会话/锁/配置 | 进程内存 | Redis |
 | 原始文件 | 本地磁盘 | MinIO / S3 / OSS |
-| 水平扩展 | 否（单机） | 是（chat 节点无状态） |
+| 水平扩展 | 否（单机） | 是（检索服务无状态） |
 
 ---
 
@@ -233,7 +239,7 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
 
 | 服务 | 台数 | 单台配置 | 关键参数 |
 |------|------|---------|---------|
-| chat 节点 | 2~N | 8C / 16G / 100G | `mode=cluster` `role=chat` |
+| 检索服务（role=chat） | 2~N | 8C / 16G / 100G | `mode=cluster` `role=chat`（混合检索开放接口） |
 | admin 节点 | 1 | 8C / 16G / 200G | `mode=cluster` `role=admin`（跑 ingestion） |
 | 向量库 | 1 | 8C / 32G / 500G | qdrant 单节点 或 milvus standalone |
 | MySQL | 1 | 4C / 8G / 200G | 元数据 |
@@ -247,7 +253,7 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
 
 | 服务 | 台数 | 说明 |
 |------|------|------|
-| chat 节点 | N | 无状态水平扩展 |
+| 检索服务（role=chat） | N | 无状态水平扩展（混合检索开放接口） |
 | admin 节点 | 1 | 单实例 ingestion |
 | Milvus | 集群 | etcd + 数据节点 + 索引节点 + proxy |
 | MySQL / Redis / 对象存储 | 同上 | 可按需独立扩容 |
@@ -314,11 +320,11 @@ chunk 有效新增字数 = chunk_size - chunk_overlap = 300 - 80 = 220 字符
 
 ```
 纯向量检索总 QPS = Σ(各向量库节点 QPS)         —— 向量库加节点/副本
-端到端聊天总 QPS = Σ(各 chat 节点 LLM 并发) ÷ 单次耗时  —— chat 节点无状态水平扩
+端到端聊天总 QPS = Σ(各检索服务 LLM 并发) ÷ 单次耗时  —— 检索服务无状态水平扩
 ```
 
 - **local 方案不可水平扩展**（向量在单机内存），只能换更大机器或迁移到 milvus/qdrant。
-- **milvus/qdrant 方案**：chat 节点无状态线性扩；向量库按 collection 分片/副本扩。
+- **milvus/qdrant 方案**：检索服务无状态线性扩；向量库按 collection 分片/副本扩。
 
 ---
 
