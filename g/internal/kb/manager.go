@@ -12,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/schollz/progressbar/v3"
-
 	"kb-chat-flow/internal/embedding"
 	"kb-chat-flow/internal/model"
 	redisclient "kb-chat-flow/internal/redis"
@@ -28,6 +26,13 @@ const (
 	FilePollInterval = 5 * time.Second
 	workerLockKey    = "worker:file_processor:lock"
 	workerLockTTL    = 60 * time.Second // 锁有效期，防止 worker 崩溃后死锁
+
+	// maxProcessWorkers 并发处理文件的最大 goroutine 数。
+	// 瓶颈在远程 embedding API 限流而非 CPU，固定小值避免打爆 API。
+	maxProcessWorkers = 4
+	// maxFileRetries 单个文件处理失败后的最大自动重试次数。
+	// 超过后标记为终态放弃，避免坏文件（如扫描件 PDF）每 5s 无限重试。
+	maxFileRetries = 3
 )
 
 // Manager 知识库管理器
@@ -41,6 +46,13 @@ type Manager struct {
 	stopCh       chan struct{}
 	mu           sync.RWMutex
 	stores       map[int64]vdb.VectorStore // key: vdbID -> store
+
+	// processing 正在处理的文件 ID 集合（in-flight 去重，防止下个 tick 重复捞取同一文件）
+	processingMu sync.Mutex
+	processing   map[int64]bool
+	// retryCount 进程内重试计数（文件 ID -> 已失败次数），重启后重置
+	retryCountMu sync.Mutex
+	retryCount   map[int64]int
 }
 
 // NewManager 创建知识库管理器（单例模式）
@@ -74,6 +86,8 @@ func NewManagerWithStore(cfg *model.Config, metaStore store.MetaStore, fileStore
 		redisClient:  redisClient,
 		stopCh:       make(chan struct{}),
 		stores:       make(map[int64]vdb.VectorStore),
+		processing:   make(map[int64]bool),
+		retryCount:   make(map[int64]int),
 	}
 }
 
@@ -477,7 +491,9 @@ func (m *Manager) StopFileWorker() {
 	close(m.stopCh)
 }
 
-// processPendingFiles 处理待处理的文件
+// processPendingFiles 处理待处理的文件。
+// 并发 worker 池限流；in-flight 去重避免下个 tick 重复捞取正在处理的文件；
+// 单文件失败有重试上限，超过后标记为终态放弃。
 func (m *Manager) processPendingFiles() {
 	files, err := m.store.GetUnprocessedFiles()
 	if err != nil {
@@ -485,12 +501,84 @@ func (m *Manager) processPendingFiles() {
 		return
 	}
 
+	// 过滤出当前没有在处理中的文件
+	type job struct {
+		f  model.VdbFileInfo
+		ok bool
+	}
+	var jobs []job
 	for _, f := range files {
-		if err := m.processFile(&f); err != nil {
-			slog.Error("kb_process_file_failed", "file", f.Name, "error", err)
-			m.store.UpdateFileProgress(f.ID, 0, fmt.Sprintf("处理失败: %v", err))
+		if m.markProcessing(f.ID) {
+			jobs = append(jobs, job{f: f, ok: true})
 		}
 	}
+	if len(jobs) == 0 {
+		return
+	}
+
+	// 并发处理
+	sem := make(chan struct{}, maxProcessWorkers)
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j job) {
+			defer wg.Done()
+			defer m.unmarkProcessing(j.f.ID)
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			if err := m.processFile(&j.f); err != nil {
+				slog.Error("kb_process_file_failed", "file", j.f.Name, "id", j.f.ID, "error", err)
+				m.handleFileFailure(j.f.ID, err)
+			} else {
+				// 成功则清除该文件的重试计数
+				m.clearRetry(j.f.ID)
+			}
+		}(j)
+	}
+	wg.Wait()
+}
+
+// markProcessing 原子地将文件标记为处理中；若已在处理中返回 false。
+func (m *Manager) markProcessing(fileID int64) bool {
+	m.processingMu.Lock()
+	defer m.processingMu.Unlock()
+	if m.processing[fileID] {
+		return false
+	}
+	m.processing[fileID] = true
+	return true
+}
+
+// unmarkProcessing 移除处理中标记。
+func (m *Manager) unmarkProcessing(fileID int64) {
+	m.processingMu.Lock()
+	delete(m.processing, fileID)
+	m.processingMu.Unlock()
+}
+
+// handleFileFailure 处理文件处理失败：累加重试计数，超过上限则标记为放弃。
+func (m *Manager) handleFileFailure(fileID int64, err error) {
+	m.retryCountMu.Lock()
+	m.retryCount[fileID]++
+	count := m.retryCount[fileID]
+	m.retryCountMu.Unlock()
+
+	if count >= maxFileRetries {
+		slog.Error("kb_file_abandoned_after_retries", "file_id", fileID, "retries", count, "error", err)
+		m.store.UpdateFileProgress(fileID, -1, fmt.Sprintf("处理失败(已重试%d次放弃): %v", count, err))
+		return
+	}
+
+	// 未达上限：进度回 0，等待下个 tick 重试
+	m.store.UpdateFileProgress(fileID, 0, fmt.Sprintf("处理失败(第%d/%d次)，将自动重试: %v", count, maxFileRetries, err))
+}
+
+// clearRetry 清除文件的重试计数。
+func (m *Manager) clearRetry(fileID int64) {
+	m.retryCountMu.Lock()
+	delete(m.retryCount, fileID)
+	m.retryCountMu.Unlock()
 }
 
 // processFile 处理单个文件（向量化入库）
@@ -569,7 +657,8 @@ func (m *Manager) processFile(finfo *model.VdbFileInfo) error {
 	absPath, _ := filepath.Abs(finfo.FilePath)
 	totalChunks := len(chunks)
 
-	bar := progressbar.Default(int64(totalChunks), fileName)
+	// 进度日志节流：每处理 25% 记一次，避免并发下刷屏
+	lastLoggedPercent := 0
 
 	for i := 0; i < totalChunks; i += batchSize {
 		end := i + batchSize
@@ -586,7 +675,6 @@ func (m *Manager) processFile(finfo *model.VdbFileInfo) error {
 		// 批量 embedding
 		embeddings, err := m.getEmbClient().Embed(batchTexts)
 		if err != nil {
-			bar.Finish()
 			return fmt.Errorf("embedding 失败 (batch %d-%d): %w", i, end, err)
 		}
 
@@ -603,7 +691,6 @@ func (m *Manager) processFile(finfo *model.VdbFileInfo) error {
 
 		// 插入向量存储
 		if err := vs.Insert(records); err != nil {
-			bar.Finish()
 			return fmt.Errorf("插入向量失败: %w", err)
 		}
 
@@ -615,10 +702,12 @@ func (m *Manager) processFile(finfo *model.VdbFileInfo) error {
 		m.store.UpdateFileProgress(finfo.ID, percent,
 			fmt.Sprintf("已处理 %d/%d 个文本块", end, totalChunks))
 
-		bar.Add(min(batchSize, totalChunks-i))
+		// 每推进 25% 记一条日志
+		if int(percent) >= lastLoggedPercent+25 {
+			lastLoggedPercent = int(percent)
+			slog.Info("kb_file_progress", "name", finfo.Name, "percent", percent, "chunks", fmt.Sprintf("%d/%d", end, totalChunks))
+		}
 	}
-
-	bar.Finish()
 
 	m.store.UpdateFileProgress(finfo.ID, 100, fmt.Sprintf("处理完成，共 %d 个文本块", totalChunks))
 	slog.Info("kb_process_file_done", "name", finfo.Name)
@@ -672,7 +761,8 @@ func (m *Manager) deleteVectorsBySource(vdbID int64, source string) {
 // 文本切分
 // ============================================================
 
-// splitText 简单文本切分
+// splitText 文本切分：按语义边界递归切分，优先在句子/段落边界断句，
+// 仅在无更细边界时才对超长文本按固定步长硬切（保留 overlap）。
 func splitText(text string, chunkSize, chunkOverlap int) []string {
 	if chunkSize <= 0 {
 		chunkSize = 300
@@ -681,57 +771,114 @@ func splitText(text string, chunkSize, chunkOverlap int) []string {
 	if chunkOverlap >= chunkSize {
 		chunkOverlap = chunkSize / 3
 	}
-	// 同理防止步长为负
 	if chunkOverlap < 0 {
 		chunkOverlap = 0
 	}
 
-	// 按段落分隔
-	paragraphs := strings.Split(text, "\n")
-	var chunks []string
-	var current string
+	// 归一化换行
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 
-	for _, para := range paragraphs {
-		para = strings.TrimSpace(para)
-		if para == "" {
+	// 分隔符层级：从粗到细，最后用字符级硬切
+	separators := []string{
+		"\n\n", // 段落
+		"\n",   // 行
+		"。",   // 中文句子
+		"！",
+		"？",
+		"；",
+		". ", // 英文句子
+		"! ",
+		"? ",
+		"，", // 逗号/顿号
+		",",
+		"、",
+		" ",  // 空格
+		"\t", // 制表符
+	}
+
+	return splitRecursive(text, separators, chunkSize, chunkOverlap)
+}
+
+// splitRecursive 用当前分隔符切分；超过 chunkSize 的片段用下一级分隔符继续切分。
+func splitRecursive(text string, separators []string, chunkSize, chunkOverlap int) []string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	if runeLen(trimmed) <= chunkSize {
+		return []string{trimmed}
+	}
+
+	// 无更细分隔符可用，硬切
+	if len(separators) == 0 {
+		return hardSplit(trimmed, chunkSize, chunkOverlap)
+	}
+
+	sep := separators[0]
+	// 用 SplitAfter 而非 Split，保留分隔符（句号等）在片段末尾，
+	// 否则切分会把句子结尾的标点丢掉，破坏语义完整性。
+	splits := strings.SplitAfter(trimmed, sep)
+
+	// 先按当前分隔符合并小片段，形成接近 chunkSize 的块
+	var chunks []string
+	var current strings.Builder
+	flush := func() {
+		if s := strings.TrimSpace(current.String()); s != "" {
+			chunks = append(chunks, s)
+		}
+		current.Reset()
+	}
+	for _, s := range splits {
+		if strings.TrimSpace(s) == "" {
 			continue
 		}
-
-		runes := []rune(para)
-		if len(runes) <= chunkSize {
-			if current == "" {
-				current = para
-			} else {
-				combined := current + "\n" + para
-				if len([]rune(combined)) <= chunkSize {
-					current = combined
-				} else {
-					chunks = append(chunks, current)
-					current = para
-				}
-			}
+		if current.Len() == 0 {
+			current.WriteString(s)
+		} else if runeLen(current.String())+runeLen(s) <= chunkSize {
+			current.WriteString(s)
 		} else {
-			// 长段落需要切分
-			if current != "" {
-				chunks = append(chunks, current)
-				current = ""
-			}
-			for i := 0; i < len(runes); i += chunkSize - chunkOverlap {
-				end := i + chunkSize
-				if end > len(runes) {
-					end = len(runes)
-				}
-				chunks = append(chunks, string(runes[i:end]))
-				if end == len(runes) {
-					break
-				}
-			}
+			flush()
+			current.WriteString(s)
 		}
 	}
+	flush()
 
-	if current != "" {
-		chunks = append(chunks, current)
+	// 对仍然超长的块，用下一级分隔符递归切分
+	var result []string
+	for _, c := range chunks {
+		if runeLen(c) > chunkSize {
+			result = append(result, splitRecursive(c, separators[1:], chunkSize, chunkOverlap)...)
+		} else {
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
+// hardSplit 对无语义边界的超长文本按固定步长硬切，相邻块保留 chunkOverlap 重叠。
+func hardSplit(text string, chunkSize, chunkOverlap int) []string {
+	runes := []rune(text)
+	step := chunkSize - chunkOverlap
+	if step <= 0 {
+		step = chunkSize
 	}
 
+	var chunks []string
+	for i := 0; i < len(runes); i += step {
+		end := i + chunkSize
+		if end > len(runes) {
+			end = len(runes)
+		}
+		chunks = append(chunks, string(runes[i:end]))
+		if end == len(runes) {
+			break
+		}
+	}
 	return chunks
+}
+
+// runeLen 返回字符串的字符（rune）数，而非字节数。
+func runeLen(s string) int {
+	return len([]rune(s))
 }

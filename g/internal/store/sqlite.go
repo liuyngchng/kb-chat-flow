@@ -379,11 +379,11 @@ func (s *SQLiteStore) GetFileByID(id int64) (*model.VdbFileInfo, error) {
 	return &f, nil
 }
 
-// GetUnprocessedFiles 获取未处理的文件
+// GetUnprocessedFiles 获取未处理的文件（排除已放弃 percent<0 的文件）
 func (s *SQLiteStore) GetUnprocessedFiles() ([]model.VdbFileInfo, error) {
 	rows, err := s.db.Query(
 		`SELECT id, name, uid, vdb_id, task_id, file_path, percent, process_info, file_md5, created_at
-		 FROM vdb_file_info WHERE percent != 100 ORDER BY created_at ASC`,
+		 FROM vdb_file_info WHERE percent >= 0 AND percent != 100 ORDER BY created_at ASC`,
 	)
 	if err != nil {
 		return nil, err

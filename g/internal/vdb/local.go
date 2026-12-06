@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 
@@ -115,7 +116,8 @@ func (s *LocalStore) Insert(records []model.VectorRecord) error {
 			source = r.Meta["source"]
 		}
 
-		vecBytes := floatsToBytes(r.Vector)
+		vec32 := float64ToFloat32(r.Vector)
+		vecBytes := floatsToBytes(vec32)
 		if _, err := stmt.Exec(r.ID, s.vdbID, r.Content, vecBytes, source); err != nil {
 			return fmt.Errorf("插入向量失败: %w", err)
 		}
@@ -123,7 +125,7 @@ func (s *LocalStore) Insert(records []model.VectorRecord) error {
 		newDocs[i] = vectorDoc{
 			ID:      r.ID,
 			Content: r.Content,
-			Vector:  r.Vector,
+			Vector:  vec32,
 			Source:  source,
 		}
 	}
@@ -157,7 +159,7 @@ func (s *LocalStore) Insert(records []model.VectorRecord) error {
 	return nil
 }
 
-// Search 余弦相似度检索（从内存读取）
+// Search 余弦相似度检索（从内存读取，多核并发分块扫描）
 func (s *LocalStore) Search(queryVector []float64, topK int, scoreThreshold float64) ([]model.SearchResult, error) {
 	s.mu.RLock()
 	docs := s.docs
@@ -167,17 +169,68 @@ func (s *LocalStore) Search(queryVector []float64, topK int, scoreThreshold floa
 		return nil, nil
 	}
 
-	type scoredDoc struct {
-		doc   vectorDoc
-		score float64
+	query32 := float64ToFloat32(queryVector)
+	dim := len(query32)
+
+	// 并发分块扫描：把 docs 均分给多个 worker，各自算出局部命中集
+	numWorkers := runtime.NumCPU()
+	if numWorkers > 1 {
+		n := len(docs)
+		// 数据量较小时用单线程，避免分片/合并开销
+		if n < numWorkers*256 {
+			numWorkers = 1
+		} else {
+			chunk := (n + numWorkers - 1) / numWorkers
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			var results []scoredDoc
+
+			for w := 0; w < numWorkers; w++ {
+				start := w * chunk
+				if start >= n {
+					break
+				}
+				end := start + chunk
+				if end > n {
+					end = n
+				}
+				wg.Add(1)
+				go func(docs []vectorDoc, query []float32, d int, threshold float64) {
+					defer wg.Done()
+					local := make([]scoredDoc, 0, len(docs))
+					for _, doc := range docs {
+						if len(doc.Vector) != d {
+							continue
+						}
+						score := cosineSimilarity32(query, doc.Vector)
+						if score >= threshold {
+							local = append(local, scoredDoc{doc: doc, score: score})
+						}
+					}
+					if len(local) > 0 {
+						mu.Lock()
+						results = append(results, local...)
+						mu.Unlock()
+					}
+				}(docs[start:end], query32, dim, scoreThreshold)
+			}
+			wg.Wait()
+
+			sort.Slice(results, func(i, j int) bool {
+				return results[i].score > results[j].score
+			})
+
+			return formatResults(results, topK), nil
+		}
 	}
 
+	// 单线程路径
 	var results []scoredDoc
 	for _, doc := range docs {
-		if len(doc.Vector) != len(queryVector) {
+		if len(doc.Vector) != dim {
 			continue
 		}
-		score := cosineSimilarity(queryVector, doc.Vector)
+		score := cosineSimilarity32(query32, doc.Vector)
 		if score >= scoreThreshold {
 			results = append(results, scoredDoc{doc: doc, score: score})
 		}
@@ -187,6 +240,11 @@ func (s *LocalStore) Search(queryVector []float64, topK int, scoreThreshold floa
 		return results[i].score > results[j].score
 	})
 
+	return formatResults(results, topK), nil
+}
+
+// formatResults 将排序后的命中集截断到 topK 并转为 model.SearchResult
+func formatResults(results []scoredDoc, topK int) []model.SearchResult {
 	if topK > len(results) {
 		topK = len(results)
 	}
@@ -201,8 +259,7 @@ func (s *LocalStore) Search(queryVector []float64, topK int, scoreThreshold floa
 			Score:   r.score,
 		}
 	}
-
-	return formatted, nil
+	return formatted
 }
 
 // DeleteByIDs 根据 ID 删除（同时更新 DB 和内存）
@@ -327,8 +384,14 @@ func (s *LocalStore) Close() error {
 type vectorDoc struct {
 	ID      string
 	Content string
-	Vector  []float64
+	Vector  []float32
 	Source  string
+}
+
+// scoredDoc 检索命中的文档及其相似度分数
+type scoredDoc struct {
+	doc   vectorDoc
+	score float64
 }
 
 func (s *LocalStore) loadMem() error {
@@ -362,38 +425,40 @@ func (s *LocalStore) loadMem() error {
 	return nil
 }
 
-// floatsToBytes 将 float64 切片转为二进制 BLOB
-func floatsToBytes(f []float64) []byte {
-	buf := make([]byte, len(f)*8)
+// floatsToBytes 将 float32 切片转为二进制 BLOB（每条 4 字节）
+func floatsToBytes(f []float32) []byte {
+	buf := make([]byte, len(f)*4)
 	for i, v := range f {
-		binary.LittleEndian.PutUint64(buf[i*8:], math.Float64bits(v))
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
 	}
 	return buf
 }
 
-// bytesToFloats 将二进制 BLOB 转回 float64 切片
-func bytesToFloats(b []byte) []float64 {
-	if len(b)%8 != 0 {
+// bytesToFloats 将二进制 BLOB 转回 float32 切片
+func bytesToFloats(b []byte) []float32 {
+	if len(b)%4 != 0 {
 		return nil
 	}
-	f := make([]float64, len(b)/8)
+	f := make([]float32, len(b)/4)
 	for i := range f {
-		f[i] = math.Float64frombits(binary.LittleEndian.Uint64(b[i*8:]))
+		f[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
 	}
 	return f
 }
 
-// cosineSimilarity 计算余弦相似度 [0, 1]
-func cosineSimilarity(a, b []float64) float64 {
+// cosineSimilarity32 计算两个 float32 向量的余弦相似度 [0, 1]
+func cosineSimilarity32(a, b []float32) float64 {
 	if len(a) != len(b) || len(a) == 0 {
 		return 0
 	}
 
 	var dotProduct, normA, normB float64
 	for i := range a {
-		dotProduct += a[i] * b[i]
-		normA += a[i] * a[i]
-		normB += b[i] * b[i]
+		ai := float64(a[i])
+		bi := float64(b[i])
+		dotProduct += ai * bi
+		normA += ai * ai
+		normB += bi * bi
 	}
 
 	if normA == 0 || normB == 0 {
@@ -402,3 +467,5 @@ func cosineSimilarity(a, b []float64) float64 {
 
 	return dotProduct / (math.Sqrt(normA) * math.Sqrt(normB))
 }
+
+// 注：float64ToFloat32 已在同包 qdrant.go 中定义，local.go 复用。

@@ -3,6 +3,7 @@ package vdb
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 
 	"kb-chat-flow/internal/model"
@@ -104,7 +105,12 @@ func (s *QdrantStore) Insert(records []model.VectorRecord) error {
 
 	points := make([]*qdrant.PointStruct, len(records))
 	for i, r := range records {
-		pointID := qdrant.NewIDNum(uint64(i + 1))
+		// r.ID 是全局唯一的 chunk ID（如 "<文件名>_chunk_<n>"）。
+		// 之前用 uint64(i+1) 作为 pointID，而 i 是批次内索引，导致每批 10 条
+		// 都复用 1..10，Upsert 语义下同 ID 互相覆盖，最终 collection 只剩最后一批。
+		// Qdrant 的 UUID point ID 要求合法 UUID，r.ID 是任意字符串，不能直接用，
+		// 因此用 FNV-1a 64 位哈希确定性映射为数值 point ID；r.ID 原样保留在 doc_id payload 中。
+		pointID := qdrant.NewIDNum(hashPointID(r.ID))
 
 		source := ""
 		if r.Meta != nil {
@@ -266,6 +272,14 @@ func float64ToFloat32(f []float64) []float32 {
 		v[i] = float32(val)
 	}
 	return v
+}
+
+// hashPointID 将任意字符串 chunk ID 确定性映射为 64 位数值 point ID。
+// 用 FNV-1a：分布均匀、无碰撞放大风险（单个知识库内 chunk 数量远小于 2^64）。
+func hashPointID(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
 }
 
 func getPayloadString(payload map[string]*qdrant.Value, key string) string {
