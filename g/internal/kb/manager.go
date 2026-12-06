@@ -332,7 +332,13 @@ func (m *Manager) SearchInKB(query string, vdbID int64, uid string, topK int, sc
 		}
 	}
 
-	results, err := vs.Search(queryVec, retrieveN, scoreThreshold)
+	// 优先走混合检索（Qdrant 后端），否则纯 dense 检索
+	var results []model.SearchResult
+	if hs, ok := vs.(vdb.HybridSearcher); ok {
+		results, err = hs.SearchHybrid(query, queryVec, retrieveN, scoreThreshold)
+	} else {
+		results, err = vs.Search(queryVec, retrieveN, scoreThreshold)
+	}
 	if err != nil {
 		return "", err
 	}

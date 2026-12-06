@@ -32,3 +32,12 @@ type VectorStore interface {
 	// Purge 清空当前 store 的所有数据
 	Purge() error
 }
+
+// HybridSearcher 可选的混合检索能力接口。
+// 实现了该接口的 VectorStore 会在检索时走 dense+sparse 混合检索（如 Qdrant 后端）。
+// 未实现的（local/milvus）继续走纯 dense 检索。
+type HybridSearcher interface {
+	// SearchHybrid 混合检索：query 为原始查询文本（用于生成 sparse），
+	// queryVector 为 query 的 dense 向量。
+	SearchHybrid(query string, queryVector []float64, topK int, scoreThreshold float64) ([]model.SearchResult, error)
+}

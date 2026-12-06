@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"kb-chat-flow/internal/model"
+	"kb-chat-flow/internal/sparse"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -16,9 +17,14 @@ import (
 	qdrant "github.com/qdrant/go-client/qdrant"
 )
 
-const qdrantCollectionPrefix = "kb_"
+const (
+	qdrantCollectionPrefix = "kb_"
+	// named vector 名称：dense 语义向量 + sparse 关键词向量
+	denseVectorName  = "dense"
+	sparseVectorName = "sparse"
+)
 
-// QdrantStore Qdrant 向量存储
+// QdrantStore Qdrant 向量存储（支持 dense + sparse 混合检索）
 type QdrantStore struct {
 	ctx               context.Context
 	conn              *grpc.ClientConn
@@ -26,6 +32,8 @@ type QdrantStore struct {
 	collectionsClient qdrant.CollectionsClient
 	collectionName    string
 	vdbID             int64
+
+	tokenizer *sparse.Tokenizer // 中文分词，用于生成 sparse 向量；nil 表示降级为纯 dense
 }
 
 // NewQdrantStore 创建 Qdrant 向量存储连接
@@ -56,6 +64,13 @@ func NewQdrantStore(host string, port int, apiKey string, useTLS bool, vdbID int
 
 	collectionName := fmt.Sprintf("%s%d", qdrantCollectionPrefix, vdbID)
 
+	// 初始化中文分词器（用于 sparse 向量）。失败则降级为纯 dense，不阻断创建。
+	tokenizer, err := sparse.NewTokenizer()
+	if err != nil {
+		slog.Warn("vdb_qdrant_tokenizer_init_failed_fallback_dense", "error", err)
+		tokenizer = nil
+	}
+
 	return &QdrantStore{
 		ctx:               ctx,
 		conn:              conn,
@@ -63,28 +78,53 @@ func NewQdrantStore(host string, port int, apiKey string, useTLS bool, vdbID int
 		collectionsClient: qdrant.NewCollectionsClient(conn),
 		collectionName:    collectionName,
 		vdbID:             vdbID,
+		tokenizer:         tokenizer,
 	}, nil
 }
 
-// EnsureCollection 确保 collection 存在，不存在则创建
+// EnsureCollection 确保 collection 存在，不存在则创建（dense + sparse named vectors）
 func (s *QdrantStore) EnsureCollection(dimension int) error {
 	// 检查 collection 是否存在
-	_, err := s.collectionsClient.Get(s.ctx, &qdrant.GetCollectionInfoRequest{
+	info, err := s.collectionsClient.Get(s.ctx, &qdrant.GetCollectionInfoRequest{
 		CollectionName: s.collectionName,
 	})
 	if err == nil {
-		slog.Info("vdb_qdrant_collection_exists", "name", s.collectionName)
+		// 已存在：检测是否为旧版纯 dense schema（无 sparse），是则提示重建
+		if info.GetResult() != nil && info.GetResult().GetConfig() != nil {
+			params := info.GetResult().GetConfig().GetParams()
+			if params == nil || params.GetSparseVectorsConfig() == nil {
+				return fmt.Errorf(
+					"Qdrant collection %s 为旧版纯向量 schema（无 sparse 字段），不支持混合检索。"+
+						"请删除该 collection 后重新创建（数据会重新入库）", s.collectionName,
+				)
+			}
+		}
+		slog.Info("vdb_qdrant_collection_exists_hybrid", "name", s.collectionName)
 		return nil
 	}
 
-	// 创建 collection
+	// 创建 collection：dense（HNSW 余弦）+ sparse（倒排索引）
 	_, err = s.collectionsClient.Create(s.ctx, &qdrant.CreateCollection{
 		CollectionName: s.collectionName,
 		VectorsConfig: &qdrant.VectorsConfig{
-			Config: &qdrant.VectorsConfig_Params{
-				Params: &qdrant.VectorParams{
-					Size:     uint64(dimension),
-					Distance: qdrant.Distance_Cosine,
+			Config: &qdrant.VectorsConfig_ParamsMap{
+				ParamsMap: &qdrant.VectorParamsMap{
+					Map: map[string]*qdrant.VectorParams{
+						denseVectorName: {
+							Size:     uint64(dimension),
+							Distance: qdrant.Distance_Cosine,
+						},
+					},
+				},
+			},
+		},
+		SparseVectorsConfig: &qdrant.SparseVectorConfig{
+			Map: map[string]*qdrant.SparseVectorParams{
+				sparseVectorName: {
+					Index: &qdrant.SparseIndexConfig{
+						// 默认：<1000 向量全量扫描，超过则用倒排索引
+						FullScanThreshold: uint64Ptr(1000),
+					},
 				},
 			},
 		},
@@ -93,7 +133,7 @@ func (s *QdrantStore) EnsureCollection(dimension int) error {
 		return fmt.Errorf("创建 Qdrant collection 失败: %w", err)
 	}
 
-	slog.Info("vdb_qdrant_collection_created", "name", s.collectionName, "dim", dimension)
+	slog.Info("vdb_qdrant_collection_created_hybrid", "name", s.collectionName, "dim", dimension)
 	return nil
 }
 
@@ -119,13 +159,10 @@ func (s *QdrantStore) Insert(records []model.VectorRecord) error {
 
 		points[i] = &qdrant.PointStruct{
 			Id: pointID,
-			Vectors: &qdrant.Vectors{
-				VectorsOptions: &qdrant.Vectors_Vector{
-					Vector: &qdrant.Vector{
-						Data: float64ToFloat32(r.Vector),
-					},
-				},
-			},
+			Vectors: qdrant.NewVectorsMap(map[string]*qdrant.Vector{
+				denseVectorName:  qdrant.NewVectorDense(float64ToFloat32(r.Vector)),
+				sparseVectorName: s.sparseVectorFor(r.Content),
+			}),
 			Payload: map[string]*qdrant.Value{
 				"doc_id":  qdrant.NewValueString(r.ID),
 				"content": qdrant.NewValueString(r.Content),
@@ -145,7 +182,7 @@ func (s *QdrantStore) Insert(records []model.VectorRecord) error {
 	return nil
 }
 
-// Search 向量检索
+// Search 向量检索（纯 dense，作为降级路径）
 func (s *QdrantStore) Search(queryVector []float64, topK int, scoreThreshold float64) ([]model.SearchResult, error) {
 	if topK <= 0 {
 		topK = 3
@@ -184,6 +221,79 @@ func (s *QdrantStore) Search(queryVector []float64, topK int, scoreThreshold flo
 	}
 
 	return results, nil
+}
+
+// SearchHybrid 混合检索：dense + sparse，RRF 融合。
+// 若分词器不可用（tokenizer==nil），降级为纯 dense。
+func (s *QdrantStore) SearchHybrid(query string, queryVector []float64, topK int, scoreThreshold float64) ([]model.SearchResult, error) {
+	if topK <= 0 {
+		topK = 3
+	}
+
+	// 无分词器：降级纯 dense
+	if s.tokenizer == nil {
+		return s.Search(queryVector, topK, scoreThreshold)
+	}
+
+	sv := s.tokenizer.Encode(query)
+	if len(sv.Indices) == 0 {
+		// 查询无有效词（纯标点等），降级纯 dense
+		return s.Search(queryVector, topK, scoreThreshold)
+	}
+
+	limit := uint64(topK)
+
+	resp, err := s.pointsClient.Query(s.ctx, &qdrant.QueryPoints{
+		CollectionName: s.collectionName,
+		Prefetch: []*qdrant.PrefetchQuery{
+			{
+				Query: qdrant.NewQueryNearest(qdrant.NewVectorInputDense(float64ToFloat32(queryVector))),
+				Using: strPtr(denseVectorName),
+				Limit: &limit,
+			},
+			{
+				Query: qdrant.NewQuerySparse(sv.Indices, sv.Values),
+				Using: strPtr(sparseVectorName),
+				Limit: &limit,
+			},
+		},
+		Query: qdrant.NewQueryFusion(qdrant.Fusion_RRF),
+		Limit: &limit,
+		WithPayload: &qdrant.WithPayloadSelector{
+			SelectorOptions: &qdrant.WithPayloadSelector_Enable{Enable: true},
+		},
+	})
+	if err != nil {
+		slog.Warn("vdb_qdrant_hybrid_search_failed_fallback_dense", "error", err)
+		return s.Search(queryVector, topK, scoreThreshold)
+	}
+
+	var results []model.SearchResult
+	for _, scoredPoint := range resp.Result {
+		payload := scoredPoint.Payload
+
+		docID := getPayloadString(payload, "doc_id")
+		content := getPayloadString(payload, "content")
+		source := getPayloadString(payload, "source")
+
+		results = append(results, model.SearchResult{
+			ID:      docID,
+			Content: content,
+			Meta:    map[string]string{"source": source},
+			Score:   float64(scoredPoint.Score),
+		})
+	}
+
+	return results, nil
+}
+
+// sparseVectorFor 为 chunk 文本生成 sparse 向量；分词器不可用时返回零值（Qdrant 接受空 sparse）。
+func (s *QdrantStore) sparseVectorFor(content string) *qdrant.Vector {
+	if s.tokenizer == nil {
+		return qdrant.NewVectorSparse(nil, nil)
+	}
+	sv := s.tokenizer.Encode(content)
+	return qdrant.NewVectorSparse(sv.Indices, sv.Values)
 }
 
 // DeleteByIDs 根据 ID 列表删除（通过 payload doc_id 匹配）
@@ -289,4 +399,12 @@ func getPayloadString(payload map[string]*qdrant.Value, key string) string {
 		}
 	}
 	return ""
+}
+
+func uint64Ptr(v uint64) *uint64 {
+	return &v
+}
+
+func strPtr(v string) *string {
+	return &v
 }
