@@ -110,8 +110,21 @@ info "准备构建上下文: $BUILD_DIR"
 cp "$SCRIPT_DIR/$BINARY" "$BUILD_DIR/"
 cp "$SCRIPT_DIR/Dockerfile" "$BUILD_DIR/"
 cp "$SCRIPT_DIR/cfg.yml.template" "$BUILD_DIR/cfg.yml.template"
-cp -r "$SCRIPT_DIR/dt" "$BUILD_DIR/dt"
-cp -r "$SCRIPT_DIR/vdb" "$BUILD_DIR/vdb"
+
+# dt / vdb 是运行时生成的目录（fastText 模型、本地向量库），源码里不一定存在；
+# Dockerfile 里有 COPY dt/vdb，所以这里保证构建上下文里始终有这两个目录。
+# 有内容就打包内容，没内容就打空目录，镜像首次启动时自行创建/训练。
+mkdir -p "$BUILD_DIR/dt" "$BUILD_DIR/vdb"
+if [[ -d "$SCRIPT_DIR/dt" ]]; then
+    cp -r "$SCRIPT_DIR/dt/." "$BUILD_DIR/dt/"
+else
+    warn "  dt 目录不存在，fastText 模型未打包（首次启动会重新训练）"
+fi
+if [[ -d "$SCRIPT_DIR/vdb" ]]; then
+    cp -r "$SCRIPT_DIR/vdb/." "$BUILD_DIR/vdb/"
+else
+    warn "  vdb 目录不存在，本地向量库未打包（首次启动会重新生成）"
+fi
 
 # ---- Step 3: 打 Docker 镜像 ----
 info "构建镜像: $FULL_IMAGE"
